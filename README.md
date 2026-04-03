@@ -1,8 +1,6 @@
 # LaserHaus Lead Scraper
 
-Finds aesthetic/medical businesses in Reno, Tahoe, and Northern CA likely to need laser equipment. Results go directly into a Google Sheet, categorized by laser type.
-
-**100% free to run** — uses Yelp Fusion API (free tier) + Google Sheets API (free with service account).
+Finds aesthetic/medical businesses in Reno, Tahoe, and Northern CA likely to need laser equipment. Scrapes Yellow Pages directly — **no API keys, no accounts, completely free**. Results go into a Google Sheet categorized by laser type.
 
 ---
 
@@ -24,17 +22,7 @@ Finds aesthetic/medical businesses in Reno, Tahoe, and Northern CA likely to nee
 pip install -r requirements.txt
 ```
 
-### Step 2 — Free Yelp API Key (2 minutes)
-
-1. Go to [yelp.com/developers](https://www.yelp.com/developers)
-2. Log in or create a free account
-3. Click **Create App** — fill in any app name (e.g. "LaserHaus Leads")
-4. Copy your **API Key**
-5. Set it: `export YELP_API_KEY="your_key_here"`
-
-> Free tier: 500 API calls/day. A full run uses ~117 calls — well within limits.
-
-### Step 3 — Google Sheets (free, one-time setup)
+### Step 2 — Google Sheets (free, one-time)
 
 **A. Enable the APIs:**
 1. Go to [console.cloud.google.com](https://console.cloud.google.com)
@@ -49,7 +37,7 @@ pip install -r requirements.txt
 
 **C. Set up your Google Sheet:**
 1. Create a new blank Google Sheet at [sheets.google.com](https://sheets.google.com)
-2. Open the `service_account.json` file — find the `client_email` field
+2. Open `service_account.json` — find the `client_email` field
 3. Share your Google Sheet with that email address (give it **Editor** access)
 4. Copy the Sheet ID from the URL: `https://docs.google.com/spreadsheets/d/**THIS_PART**/edit`
 5. Set it: `export GOOGLE_SHEET_ID="your_sheet_id"`
@@ -59,12 +47,11 @@ pip install -r requirements.txt
 ## Running the Scraper
 
 ```bash
-export YELP_API_KEY="your_key"
 export GOOGLE_SHEET_ID="your_sheet_id"
 python scraper.py
 ```
 
-The script will log progress and write results in batches. Full run takes ~5–10 minutes.
+Full run takes ~10–15 minutes (intentional delays to avoid getting blocked by Yellow Pages).
 
 ---
 
@@ -74,14 +61,14 @@ The script will log progress and write results in batches. Full run takes ~5–1
 |---|---|
 | Business Name | Company name |
 | Laser Category | Hair Removal / Rejuvenation / Tattoo Removal |
-| Description | Yelp business categories |
+| Description | Short blurb from Yellow Pages listing |
 | Contact Person | Name/title scraped from their website (best effort) |
 | Phone | Business phone number |
 | Email | Email scraped from their website (when available) |
 | Website | Business website URL |
-| Address | Full street address |
+| Address | Street address |
 | City/Region | Which search location found this lead |
-| Source Search Term | The Yelp query that found them |
+| Source Search Term | The query that found them |
 | Date Scraped | Date the record was created |
 
 ---

@@ -2,28 +2,26 @@
 LaserHaus Lead Scraper
 Finds medical/aesthetic businesses in Reno/Tahoe/Northern CA
 that are likely candidates for laser equipment purchases.
-Uses the FREE Yelp Fusion API (500 calls/day, no credit card).
+Scrapes Yellow Pages directly — no API key required, completely free.
 Outputs results to a Google Sheet.
 """
 
-import os
 import re
 import time
 import logging
 import requests
 import gspread
+import os
 from bs4 import BeautifulSoup
 from google.oauth2.service_account import Credentials
 from datetime import datetime
 
 # ---------------------------------------------------------------------------
-# Configuration — set these as environment variables or edit directly
+# Configuration
 # ---------------------------------------------------------------------------
-YELP_API_KEY         = os.getenv("YELP_API_KEY", "YOUR_YELP_API_KEY")
 GOOGLE_SHEET_ID      = os.getenv("GOOGLE_SHEET_ID", "YOUR_GOOGLE_SHEET_ID")
 SERVICE_ACCOUNT_FILE = os.getenv("SERVICE_ACCOUNT_FILE", "service_account.json")
 
-# Search locations
 LOCATIONS = [
     "Reno, NV",
     "Sparks, NV",
@@ -36,35 +34,40 @@ LOCATIONS = [
     "Redding, CA",
 ]
 
-# (yelp_category_alias_or_term, [laser_categories])
-# Yelp categories: https://www.yelp.com/developers/documentation/v3/category_list
+# (search term, [laser categories])
 SEARCH_CATEGORIES = [
-    ("medical spas",              ["Hair Removal", "Rejuvenation", "Tattoo Removal"]),
-    ("tattoo removal",            ["Tattoo Removal"]),
-    ("laser hair removal",        ["Hair Removal"]),
-    ("skin care",                 ["Rejuvenation"]),
-    ("dermatologists",            ["Rejuvenation", "Tattoo Removal"]),
-    ("plastic surgeons",          ["Rejuvenation"]),
-    ("cosmetic surgeons",         ["Rejuvenation"]),
-    ("aestheticians",             ["Hair Removal", "Rejuvenation"]),
-    ("hair removal",              ["Hair Removal"]),
-    ("laser clinics",             ["Hair Removal", "Rejuvenation", "Tattoo Removal"]),
-    ("day spas",                  ["Rejuvenation", "Hair Removal"]),
-    ("electrolysis",              ["Hair Removal"]),
-    ("permanent makeup",          ["Hair Removal", "Rejuvenation"]),
+    ("medical spa",           ["Hair Removal", "Rejuvenation", "Tattoo Removal"]),
+    ("tattoo removal",        ["Tattoo Removal"]),
+    ("laser hair removal",    ["Hair Removal"]),
+    ("skin care clinic",      ["Rejuvenation"]),
+    ("dermatologist",         ["Rejuvenation", "Tattoo Removal"]),
+    ("plastic surgeon",       ["Rejuvenation"]),
+    ("cosmetic surgeon",      ["Rejuvenation"]),
+    ("aesthetician",          ["Hair Removal", "Rejuvenation"]),
+    ("hair removal",          ["Hair Removal"]),
+    ("laser clinic",          ["Hair Removal", "Rejuvenation", "Tattoo Removal"]),
+    ("day spa",               ["Rejuvenation", "Hair Removal"]),
+    ("electrolysis",          ["Hair Removal"]),
 ]
 
-YELP_SEARCH_URL = "https://api.yelp.com/v3/businesses/search"
-RESULTS_PER_PAGE = 50   # Yelp max per request
-MAX_PAGES        = 2    # up to 100 results per city/category combo
-REQUEST_DELAY    = 0.5  # seconds between Yelp API calls
-WEBSITE_TIMEOUT  = 8    # seconds for website scraping
+REQUEST_DELAY   = 2.0   # seconds between requests (be polite, avoid blocks)
+WEBSITE_TIMEOUT = 8
+MAX_YP_PAGES    = 3     # Yellow Pages results pages per query (10 results each)
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger(__name__)
 
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
 # ---------------------------------------------------------------------------
-# Google Sheets setup
+# Google Sheets
 # ---------------------------------------------------------------------------
 SHEET_HEADERS = [
     "Business Name",
@@ -96,17 +99,14 @@ def init_sheet_headers(sheet):
 
 
 # ---------------------------------------------------------------------------
-# Website scraping helpers
+# Website scraping for email / contact person
 # ---------------------------------------------------------------------------
-BROWSER_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/120.0.0.0 Safari/537.36"
-    )
-}
-
 EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
+
+SKIP_EMAIL_FRAGMENTS = {
+    "example", "domain", "schema", "sentry", "w3.org",
+    "placeholder", "yourdomain", "test", "sample",
+}
 
 CONTACT_TITLE_RE = re.compile(
     r"\b(MD|DO|NP|PA|RN|LE|CEO|owner|founder|director|manager|"
@@ -114,13 +114,10 @@ CONTACT_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 
-SKIP_EMAIL_DOMAINS = {"example", "domain", "schema", "sentry", "w3.org", "placeholder",
-                      "yourdomain", "email", "test", "sample"}
-
 
 def scrape_website(url: str) -> dict:
     result = {"email": "", "contact_person": ""}
-    if not url:
+    if not url or url.startswith("https://www.yellowpages.com"):
         return result
     try:
         resp = requests.get(url, headers=BROWSER_HEADERS, timeout=WEBSITE_TIMEOUT)
@@ -130,7 +127,8 @@ def scrape_website(url: str) -> dict:
         text = soup.get_text(separator=" ")
 
         emails = EMAIL_RE.findall(text)
-        emails = [e for e in emails if not any(s in e.lower() for s in SKIP_EMAIL_DOMAINS)]
+        emails = [e for e in emails
+                  if not any(s in e.lower() for s in SKIP_EMAIL_FRAGMENTS)]
         if emails:
             result["email"] = emails[0]
 
@@ -145,61 +143,66 @@ def scrape_website(url: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Yelp API helpers
+# Yellow Pages scraper
 # ---------------------------------------------------------------------------
+YP_BASE = "https://www.yellowpages.com/search"
 
-def yelp_search(api_key: str, term: str, location: str, offset: int = 0) -> list[dict]:
-    headers = {"Authorization": f"Bearer {api_key}"}
+
+def scrape_yellowpages(search_term: str, location: str, page: int = 1) -> list[dict]:
+    """Scrape one page of Yellow Pages results. Returns list of raw business dicts."""
     params = {
-        "term":     term,
-        "location": location,
-        "limit":    RESULTS_PER_PAGE,
-        "offset":   offset,
+        "search_terms": search_term,
+        "geo_location_terms": location,
+        "page": page,
     }
     try:
-        resp = requests.get(YELP_SEARCH_URL, headers=headers, params=params, timeout=10)
-        if resp.status_code == 200:
-            return resp.json().get("businesses", [])
-        else:
-            log.warning("Yelp API error %d for '%s' in %s", resp.status_code, term, location)
+        resp = requests.get(YP_BASE, params=params, headers=BROWSER_HEADERS, timeout=12)
+        if resp.status_code != 200:
+            log.warning("YP returned %d for '%s' in %s", resp.status_code, search_term, location)
+            return []
+        soup = BeautifulSoup(resp.text, "lxml")
+        return parse_yp_results(soup)
     except Exception as exc:
-        log.warning("Yelp request failed: %s", exc)
-    return []
+        log.warning("YP request failed: %s", exc)
+        return []
 
 
-def format_address(business: dict) -> str:
-    loc = business.get("location", {})
-    parts = loc.get("display_address", [])
-    return ", ".join(parts)
+def parse_yp_results(soup: BeautifulSoup) -> list[dict]:
+    businesses = []
+    for card in soup.select("div.result"):
+        try:
+            name_tag = card.select_one("a.business-name span")
+            name     = name_tag.get_text(strip=True) if name_tag else ""
+            if not name:
+                continue
 
+            phone_tag = card.select_one("div.phones.phone.primary")
+            phone     = phone_tag.get_text(strip=True) if phone_tag else ""
 
-def build_lead(business: dict, web_data: dict, laser_categories: list[str],
-               search_term: str, city_label: str) -> dict:
-    name    = business.get("name", "")
-    phone   = business.get("phone", "").replace("+1", "").strip()
-    website = business.get("url", "")  # Yelp page URL as fallback
-    # Prefer actual business website if Yelp returned one
-    biz_url = business.get("website", "") or website
-    address = format_address(business)
-    cats    = ", ".join(laser_categories)
-    today   = datetime.today().strftime("%Y-%m-%d")
+            addr_street = card.select_one("span.street-address")
+            addr_city   = card.select_one("span.locality")
+            address     = ""
+            if addr_street:
+                address = addr_street.get_text(strip=True)
+            if addr_city:
+                address += (", " if address else "") + addr_city.get_text(strip=True)
 
-    # Yelp doesn't provide a description field in search results
-    yelp_cats = ", ".join(c["title"] for c in business.get("categories", []))
+            website_tag = card.select_one("a.track-visit-website")
+            website     = website_tag["href"] if website_tag and website_tag.get("href") else ""
 
-    return {
-        "Business Name":      name,
-        "Laser Category":     cats,
-        "Description":        yelp_cats,
-        "Contact Person":     web_data.get("contact_person", ""),
-        "Phone":              phone,
-        "Email":              web_data.get("email", ""),
-        "Website":            biz_url,
-        "Address":            address,
-        "City/Region":        city_label,
-        "Source Search Term": search_term,
-        "Date Scraped":       today,
-    }
+            desc_tag    = card.select_one("p.snippet")
+            description = desc_tag.get_text(strip=True) if desc_tag else ""
+
+            businesses.append({
+                "name":        name,
+                "phone":       phone,
+                "address":     address,
+                "website":     website,
+                "description": description,
+            })
+        except Exception:
+            continue
+    return businesses
 
 
 # ---------------------------------------------------------------------------
@@ -207,35 +210,45 @@ def build_lead(business: dict, web_data: dict, laser_categories: list[str],
 # ---------------------------------------------------------------------------
 
 def scrape_all_leads() -> list[dict]:
-    seen_ids  = set()
-    all_leads = []
+    seen = set()   # deduplicate by (name, address)
+    leads = []
+    today = datetime.today().strftime("%Y-%m-%d")
 
     for city in LOCATIONS:
         log.info("--- %s ---", city)
         for search_term, laser_categories in SEARCH_CATEGORIES:
             log.info("  '%s'", search_term)
-            for page in range(MAX_PAGES):
-                offset    = page * RESULTS_PER_PAGE
-                businesses = yelp_search(YELP_API_KEY, search_term, city, offset)
-                if not businesses:
+            for page in range(1, MAX_YP_PAGES + 1):
+                results = scrape_yellowpages(search_term, city, page)
+                if not results:
                     break
                 time.sleep(REQUEST_DELAY)
 
-                for biz in businesses:
-                    biz_id = biz.get("id")
-                    if not biz_id or biz_id in seen_ids:
+                for biz in results:
+                    key = (biz["name"].lower(), biz["address"].lower())
+                    if key in seen:
                         continue
-                    seen_ids.add(biz_id)
+                    seen.add(key)
 
-                    # Try to get email/contact from their actual website
-                    website  = biz.get("website") or ""
-                    web_data = scrape_website(website) if website else {}
+                    web_data = scrape_website(biz["website"])
+                    time.sleep(0.5)
 
-                    lead = build_lead(biz, web_data, laser_categories, search_term, city)
-                    all_leads.append(lead)
-                    log.info("    + %s", lead["Business Name"])
+                    leads.append({
+                        "Business Name":      biz["name"],
+                        "Laser Category":     ", ".join(laser_categories),
+                        "Description":        biz["description"],
+                        "Contact Person":     web_data["contact_person"],
+                        "Phone":              biz["phone"],
+                        "Email":              web_data["email"],
+                        "Website":            biz["website"],
+                        "Address":            biz["address"],
+                        "City/Region":        city,
+                        "Source Search Term": search_term,
+                        "Date Scraped":       today,
+                    })
+                    log.info("    + %s", biz["name"])
 
-    return all_leads
+    return leads
 
 
 def write_leads_to_sheet(sheet, leads: list[dict]):
@@ -250,11 +263,6 @@ def write_leads_to_sheet(sheet, leads: list[dict]):
 # ---------------------------------------------------------------------------
 
 def main():
-    if YELP_API_KEY == "YOUR_YELP_API_KEY":
-        raise SystemExit(
-            "ERROR: Set YELP_API_KEY env var (or edit scraper.py).\n"
-            "Get a free key at: https://www.yelp.com/developers/v3/manage_app"
-        )
     if GOOGLE_SHEET_ID == "YOUR_GOOGLE_SHEET_ID":
         raise SystemExit(
             "ERROR: Set GOOGLE_SHEET_ID env var (or edit scraper.py)."
